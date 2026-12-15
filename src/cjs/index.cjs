@@ -19,8 +19,16 @@ function base (ALPHABET) {
   }
   const BASE = ALPHABET.length
   const LEADER = ALPHABET.charAt(0)
-  const FACTOR = Math.log(BASE) / Math.log(256) // log(BASE) / log(256), rounded up
-  const iFACTOR = Math.log(256) / Math.log(BASE) // log(256) / log(BASE), rounded up
+  // Group three bytes and as many digits as fit in 24 bits. Each
+  // multiply-add is below BYTE_BASE * digitBase <= 2^48 and exact.
+  const BYTE_BASE = 0x1000000
+  let digits = 1
+  const radix = Math.max(BASE, 2)
+  let digitBase = radix
+  while (digitBase * radix <= BYTE_BASE) {
+    digitBase *= radix
+    digits++
+  }
   function encode (source) {
     // eslint-disable-next-line no-empty
     if (source instanceof Uint8Array) { } else if (ArrayBuffer.isView(source)) {
@@ -30,87 +38,85 @@ function base (ALPHABET) {
     }
     if (!(source instanceof Uint8Array)) { throw new TypeError('Expected Uint8Array') }
     if (source.length === 0) { return '' }
-    // Skip & count leading zeroes.
     let zeroes = 0
-    let length = 0
-    let pbegin = 0
-    const pend = source.length
-    while (pbegin !== pend && source[pbegin] === 0) {
-      pbegin++
-      zeroes++
-    }
-    // Allocate enough space in big-endian base58 representation.
-    const size = ((pend - pbegin) * iFACTOR + 1) >>> 0
-    const b58 = new Uint8Array(size)
-    // Process the bytes.
-    while (pbegin !== pend) {
-      let carry = source[pbegin]
-      // Apply "b58 = b58 * 256 + ch".
-      let i = 0
-      for (let it1 = size - 1; (carry !== 0 || i < length) && (it1 !== -1); it1--, i++) {
-        carry += (256 * b58[it1]) >>> 0
-        b58[it1] = (carry % BASE) >>> 0
-        carry = (carry / BASE) >>> 0
+    while (source[zeroes] === 0) { zeroes++ }
+    if (zeroes === source.length || BASE === 0) { return LEADER.repeat(zeroes) }
+    if (BASE === 1) { throw new Error('Non-zero carry') }
+    // Up to four bytes fit directly in an unsigned 32-bit integer.
+    let result = ''
+    if (source.length - zeroes <= 4) {
+      let word = 0
+      for (let k = zeroes; k < source.length; k++) { word = word * 256 + source[k] }
+      while (word) {
+        result = ALPHABET.charAt(word % BASE) + result
+        word = (word / BASE) >>> 0
       }
-      if (carry !== 0) { throw new Error('Non-zero carry') }
-      length = i
-      pbegin++
+      return LEADER.repeat(zeroes) + result
     }
-    // Skip leading zeroes in base58 result.
-    let it2 = size - length
-    while (it2 !== size && b58[it2] === 0) {
-      it2++
+    // Accumulate in little-endian groups. Only the first input group
+    // may be short, so every subsequent shift is by three bytes.
+    const groups = []
+    let pos = zeroes
+    let end = pos + ((source.length - pos) % 3 || 3)
+    for (; pos < source.length; end += 3) {
+      let carry = 0
+      while (pos < end) { carry = carry * 256 + source[pos++] }
+      for (let i = 0; i < groups.length; i++) {
+        const value = groups[i] * BYTE_BASE + carry
+        carry = Math.floor(value / digitBase)
+        groups[i] = value - carry * digitBase
+      }
+      while (carry) {
+        groups.push(carry % digitBase)
+        carry = Math.floor(carry / digitBase)
+      }
     }
-    // Translate the result into a string.
-    let str = LEADER.repeat(zeroes)
-    for (; it2 < size; ++it2) { str += ALPHABET.charAt(b58[it2]) }
-    return str
+    // Emit exactly 'digits' characters except for the highest group.
+    for (let j = 0; j < groups.length; j++) {
+      let remaining = groups[j]
+      let count = j === groups.length - 1 ? 1 : digits
+      do {
+        result = ALPHABET.charAt(remaining % BASE) + result
+        remaining = (remaining / BASE) >>> 0
+        count--
+      } while (remaining || count > 0)
+    }
+    return LEADER.repeat(zeroes) + result
   }
   function decodeUnsafe (source) {
     if (typeof source !== 'string') { throw new TypeError('Expected String') }
-    if (source.length === 0) { return new Uint8Array() }
-    let psz = 0
-    // Skip and count leading '1's.
     let zeroes = 0
-    let length = 0
-    while (source[psz] === LEADER) {
-      zeroes++
-      psz++
-    }
-    // Allocate enough space in big-endian base256 representation.
-    const size = (((source.length - psz) * FACTOR) + 1) >>> 0 // log(58) / log(256), rounded up.
-    const b256 = new Uint8Array(size)
-    // Process the characters.
-    while (psz < source.length) {
-      // Find code of next character
-      const charCode = source.charCodeAt(psz)
-      // Base map can not be indexed using char code
-      if (charCode > 255) { return }
-      // Decode character
-      let carry = BASE_MAP[charCode]
-      // Invalid character
-      if (carry === 255) { return }
-      let i = 0
-      for (let it3 = size - 1; (carry !== 0 || i < length) && (it3 !== -1); it3--, i++) {
-        carry += (BASE * b256[it3]) >>> 0
-        b256[it3] = (carry % 256) >>> 0
-        carry = (carry / 256) >>> 0
+    while (source[zeroes] === LEADER) { zeroes++ }
+    if (zeroes === source.length) { return new Uint8Array(zeroes) }
+    const groups = []
+    let pos = zeroes
+    let end = pos + ((source.length - pos) % digits || digits)
+    for (; pos < source.length; end += digits) {
+      let carry = 0
+      while (pos < end) {
+        const digit = BASE_MAP[source.charCodeAt(pos++)]
+        if (digit === undefined || digit === 255) { return }
+        carry = carry * BASE + digit
       }
-      if (carry !== 0) { throw new Error('Non-zero carry') }
-      length = i
-      psz++
+      for (let i = 0; i < groups.length; i++) {
+        const value = groups[i] * digitBase + carry
+        groups[i] = value & 0xffffff
+        carry = Math.floor(value / BYTE_BASE)
+      }
+      // digitBase <= BYTE_BASE, so the carry fits in one group.
+      if (carry) { groups.push(carry) }
     }
-    // Skip leading zeroes in b256.
-    let it4 = size - length
-    while (it4 !== size && b256[it4] === 0) {
-      it4++
+    const top = groups[groups.length - 1]
+    const width = top < 256 ? 1 : top < 65536 ? 2 : 3
+    let offset = zeroes + 3 * (groups.length - 1) + width
+    const result = new Uint8Array(offset)
+    for (let j = 0; j < groups.length; j++) {
+      const group = groups[j]
+      result[--offset] = group
+      if (offset > zeroes) { result[--offset] = group >>> 8 }
+      if (offset > zeroes) { result[--offset] = group >>> 16 }
     }
-    const vch = new Uint8Array(zeroes + (size - it4))
-    let j = zeroes
-    while (it4 !== size) {
-      vch[j++] = b256[it4++]
-    }
-    return vch
+    return result
   }
   function decode (string) {
     const buffer = decodeUnsafe(string)

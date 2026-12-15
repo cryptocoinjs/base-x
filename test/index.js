@@ -1,6 +1,8 @@
 import basex from '../src/esm/index.js'
 import tape from 'tape'
-import fixtures from './fixtures.json' assert { type: 'json' }
+import { createRequire } from 'node:module'
+
+const fixtures = createRequire(import.meta.url)('./fixtures.json')
 
 const { alphabets, invalid, valid } = fixtures
 
